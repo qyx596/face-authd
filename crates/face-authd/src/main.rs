@@ -158,12 +158,18 @@ async fn run_daemon() -> anyhow::Result<()> {
     let recognizer = load_face_recognizer_blocking()?;
     let provider: Arc<dyn FaceAuthProvider> = Arc::new(FaceProvider::new(recognizer, threshold));
     let listener = UnixListener::bind(&socket_path)?;
-    fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
+    // KDE's PAM worker runs as the desktop user, not as root.
+    let user_kde = std::env::var("FACE_AUTHD_ALLOW_USER_KDE").as_deref() == Ok("1");
+    fs::set_permissions(
+        &socket_path,
+        fs::Permissions::from_mode(if user_kde { 0o666 } else { 0o600 }),
+    )?;
     info!("face-authd listening on {}", socket_path);
     let connections = Arc::new(tokio::sync::Semaphore::new(32));
     loop {
         let (stream, _) = listener.accept().await?;
-        if stream.peer_cred()?.uid() != 0 {
+        let peer_uid = stream.peer_cred()?.uid();
+        if peer_uid != 0 && !user_kde {
             continue;
         }
         let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
@@ -172,7 +178,7 @@ async fn run_daemon() -> anyhow::Result<()> {
         let provider = Arc::clone(&provider);
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(err) = handle_client(stream, provider).await {
+            if let Err(err) = handle_client(stream, provider, peer_uid).await {
                 error!(error = %err, "client handling failed");
             }
         });
@@ -1417,9 +1423,36 @@ fn print_command_report(name: &str, command: &mut Command) -> anyhow::Result<()>
     Ok(())
 }
 
+// Never trust a username/service supplied by an unprivileged socket client.
+fn peer_may_authenticate(uid: u32, req: &AuthenticateRequest) -> bool {
+    if uid == 0 {
+        return true;
+    }
+    if req.validate().is_err() || req.service.as_deref() != Some("kde") {
+        return false;
+    }
+    let Ok(name) = std::ffi::CString::new(req.username.as_str()) else {
+        return false;
+    };
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result = std::ptr::null_mut();
+    let mut buffer = vec![0u8; 65536];
+    let status = unsafe {
+        libc::getpwnam_r(
+            name.as_ptr(),
+            &mut entry,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    status == 0 && !result.is_null() && entry.pw_uid == uid
+}
+
 async fn handle_client(
     stream: UnixStream,
     provider: Arc<dyn FaceAuthProvider>,
+    peer_uid: u32,
 ) -> anyhow::Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader).take((MAX_MESSAGE_BYTES + 1) as u64);
@@ -1432,6 +1465,12 @@ async fn handle_client(
 
     let response = match serde_json::from_str::<Request>(&line) {
         Ok(Request::Ping) => Response::Pong,
+        Ok(Request::Authenticate(req)) if !peer_may_authenticate(peer_uid, &req) => {
+            Response::Error(ErrorResponse {
+                code: "peer_denied".into(),
+                message: "peer may only authenticate its own KDE account".into(),
+            })
+        }
         Ok(Request::Authenticate(req)) => {
             // The protocol is one request per connection. PAM keeps its write
             // side open while waiting; EOF or extra input cancels the request.
@@ -1524,13 +1563,37 @@ mod ipc_tests {
     }
     async fn exchange(payload: &[u8], provider: Arc<TestProvider>) -> anyhow::Result<Vec<u8>> {
         let (server, mut client) = UnixStream::pair()?;
-        let task = tokio::spawn(handle_client(server, provider));
+        let task = tokio::spawn(handle_client(server, provider, 0));
         client.write_all(payload).await?;
         client.shutdown().await?;
         let mut result = Vec::new();
         client.read_to_end(&mut result).await?;
         task.await??;
         Ok(result)
+    }
+    #[test]
+    fn desktop_peer_cannot_impersonate_another_account_or_service() {
+        let uid = unsafe { libc::getuid() };
+        if uid == 0 {
+            return;
+        }
+        let username = std::env::var("USER").unwrap();
+        let mut req = AuthenticateRequest {
+            version: PROTOCOL_VERSION,
+            username,
+            service: Some("kde".into()),
+            tty: None,
+            rhost: None,
+        };
+        assert!(peer_may_authenticate(uid, &req));
+        req.username = "root".into();
+        assert!(!peer_may_authenticate(uid, &req));
+        req.username = std::env::var("USER").unwrap();
+        req.service = Some("sudo".into());
+        assert!(!peer_may_authenticate(uid, &req));
+        req.service = Some("kde".into());
+        req.rhost = Some("localhost".into());
+        assert!(!peer_may_authenticate(uid, &req));
     }
     #[tokio::test]
     async fn ping_and_denied_requests_do_not_access_camera() {
@@ -1602,7 +1665,7 @@ mod ipc_tests {
             cancelled: Arc::new(AtomicBool::new(false)),
         });
         let (server, mut client) = UnixStream::pair().unwrap();
-        let task = tokio::spawn(handle_client(server, p.clone()));
+        let task = tokio::spawn(handle_client(server, p.clone(), 0));
         let req = Request::Authenticate(AuthenticateRequest {
             version: PROTOCOL_VERSION,
             username: "alice".into(),
@@ -1629,7 +1692,7 @@ mod ipc_tests {
     async fn stalled_client_expires() {
         let (server, _client) = UnixStream::pair().unwrap();
         assert!(
-            tokio::time::timeout(Duration::from_secs(3), handle_client(server, provider()))
+            tokio::time::timeout(Duration::from_secs(3), handle_client(server, provider(), 0))
                 .await
                 .unwrap()
                 .is_err()

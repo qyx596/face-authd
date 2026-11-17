@@ -170,7 +170,12 @@ Defaults:
 
 - The daemon runs as root. The socket is `0600`, in a root-owned non-writable
   directory. Both endpoints verify a root peer UID. Unprivileged PAM applications
-  cannot use this interface.
+  cannot use this interface by default. For KDE screen unlock,
+  `FACE_AUTHD_ALLOW_USER_KDE=1` explicitly enables a `0666` socket. The daemon
+  then permits non-root peers only to authenticate service `kde` for an account
+  whose UID matches the kernel-provided peer UID. Cross-account and other-service
+  requests are denied before camera access. Clients still require a root daemon.
+  This option does not prove that a request originated in the lock screen.
 - Allowed services are `sudo`, `sudo-i`, `gdm-password`, `login`, `sddm`, `kde`,
   `polkit-1`. Nonempty `rhost` is denied. These are assertions by a trusted root
   client, not independent proof of an active local session.
@@ -209,3 +214,21 @@ for the native model smoke test and hardware release checks.
 ## License
 
 Project code: MIT. Model license notices are listed above.
+
+## KDE screen unlock (Arch Linux)
+
+KDE's PAM worker runs as the desktop user. Enable `FACE_AUTHD_ALLOW_USER_KDE=1`
+in a systemd service drop-in and restart the daemon, then use `examples/pam-kde`
+as the basis for `/etc/pam.d/kde`. Preserve your distribution's existing fallback
+and account/session rules. The example is specific to Arch's stock PAM stack.
+
+On the lock screen, press Enter or click Unlock to start face recognition. A
+successful match unlocks; a failed attempt continues to the password stack. The
+separate `kde-fingerprint` stack is unchanged. This configuration does not start
+face recognition automatically on wake and does not modify the login manager.
+
+OpenCV development versions >=4.8 (or 5.x) are discovered with pkg-config. Shared
+binaries retain the OpenCV SONAME selected at build time; ABI-changing system
+updates require rebuilding. A private, root-owned OpenCV shared-library directory
+selected only for this service via `LD_LIBRARY_PATH` can isolate the daemon from
+system OpenCV upgrades. Do not create compatibility symlinks between ABI versions.
